@@ -4,7 +4,7 @@
 
 [中文文档](README_CN.md)
 
-`jdev` is a single-binary, zero-dependency Go supervisor with an embedded Java Instrumentation agent designed for modern AI coding agents (Claude Code, BaoCode, Cursor, Windsurf) and human developers working across multi-module Maven repositories, multiple microservices, and multiple Java versions simultaneously.
+`jdev` is a single-binary, zero-dependency Go supervisor with an embedded Java Instrumentation agent designed for modern AI coding agents (Claude Code, BaoCode, Cursor, Windsurf) and human developers working across Spring Boot (1.x / 2.x / 3.x / 4.x, Servlet Tomcat/Jetty/Undertow, WebFlux Netty, and non-web workers), multi-module Maven repositories, multiple microservices, and multiple Java versions simultaneously.
 
 ## Why `jdev`?
 

@@ -4,7 +4,7 @@
 
 [English README](README.md)
 
-`jdev` 采用纯 Go 标准库（`CGO_ENABLED=0`）结合内置轻量 Java Instrumentation 探针实现，无需修改业务项目 `pom.xml` 或添加 `spring-boot-devtools`，开箱支持 Maven 单模块/多模块工程、多项目并行、多 Java 版本并行以及 Windows / macOS / Linux 三端运行。
+`jdev` 采用纯 Go 标准库（`CGO_ENABLED=0`）结合内置轻量 Java Instrumentation 探针实现，无需修改业务项目 `pom.xml` 或添加 `spring-boot-devtools`，开箱支持全系列 Spring Boot（1.x / 2.x / 3.x / 4.x，含 Tomcat / Jetty / Undertow / WebFlux Netty 及无端口后台 Worker）、Maven 单模块/多模块工程、多项目并行、多 Java 版本并行以及 Windows / macOS / Linux 三端运行。
 
 ## 核心特性
 
