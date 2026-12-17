@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  cross-build:
+    name: Cross-Compile (Windows / macOS / Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Vet and Cross-Build Matrix
+        run: |
+          go vet ./...
+          for target in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            echo "Building $GOOS/$GOARCH..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -o "/tmp/jdev-${GOOS}-${GOARCH}" .
+          done
+
+  test-windows:
+    name: Integration Tests (Windows + JDK 8/17/21)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: |
+            8
+            17
+            21
+      - name: Run Integration Tests
+        run: go test -v -count=1 ./...

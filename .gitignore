@@ -1,0 +1,6 @@
+/jdev
+/jdev.exe
+/dist/
+/.jdev/
+*.log
+*.tmp
