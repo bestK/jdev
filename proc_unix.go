@@ -64,10 +64,20 @@ func configureChildSysProcAttr(cmd *exec.Cmd) {
 	}
 }
 
-func configureDetachedDaemonSysProcAttr(cmd *exec.Cmd) {
+func startDetachedDaemonCommand(exe string, args []string, dir string, logFile *os.File) (int, error) {
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = dir
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true,
 	}
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Process.Release()
+	return pid, nil
 }
 
 type CPUSample struct {

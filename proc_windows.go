@@ -130,10 +130,33 @@ func configureChildSysProcAttr(cmd *exec.Cmd) {
 	}
 }
 
-func configureDetachedDaemonSysProcAttr(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: createNoWindow | createNewProcessGroup | detachedProcess | createBreakawayFromJob,
+// startDetachedDaemonCommand launches the background supervisor daemon on Windows.
+// Note: Win32 forbids combining CREATE_NO_WINDOW with DETACHED_PROCESS, and CREATE_BREAKAWAY_FROM_JOB
+// returns ERROR_ACCESS_DENIED if the parent shell's Job Object lacks JOB_OBJECT_LIMIT_BREAKAWAY_OK
+// (common in VS Code terminals and agent runners), so we gracefully fall back without breakaway.
+func startDetachedDaemonCommand(exe string, args []string, dir string, logFile *os.File) (int, error) {
+	flagsToTry := []uint32{
+		createNoWindow | createNewProcessGroup | createBreakawayFromJob,
+		createNoWindow | createNewProcessGroup,
 	}
+	var lastErr error
+	for _, flags := range flagsToTry {
+		cmd := exec.Command(exe, args...)
+		cmd.Dir = dir
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CreationFlags: flags,
+		}
+		if err := cmd.Start(); err == nil {
+			pid := cmd.Process.Pid
+			_ = cmd.Process.Release()
+			return pid, nil
+		} else {
+			lastErr = err
+		}
+	}
+	return 0, lastErr
 }
 
 type ProcessCPUSampler struct {

@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -354,9 +353,9 @@ func cmdStart(rawArgs []string) {
 	if err != nil {
 		fatalMsg(f.jsonOut, "resolve executable failed: %v", err)
 	}
-	// Copy to a global or workspace OS/arch-isolated daemon binary so CLI rebuilds never hit file locks
+	// Store daemon binary inside the instance directory so parallel instances never contend on overwriting a running .exe
 	daemonBin := fmt.Sprintf("jdev-daemon-%s-%s%s", runtime.GOOS, runtime.GOARCH, exeSuffix())
-	daemonExe := filepath.Join(GlobalJdevDir(), "bin", daemonBin)
+	daemonExe := filepath.Join(InstanceDir(rootDir, instName), "bin", daemonBin)
 	if err := copyExecutable(exe, daemonExe); err == nil {
 		exe = daemonExe
 	}
@@ -407,19 +406,11 @@ func cmdStart(rawArgs []string) {
 		fatalMsg(f.jsonOut, "open daemon log failed: %v", err)
 	}
 
-	cmd := exec.Command(exe, daemonArgs...)
-	cmd.Dir = rootDir
-	cmd.Stdout = dlf
-	cmd.Stderr = dlf
-	configureDetachedDaemonSysProcAttr(cmd)
-
-	if err := cmd.Start(); err != nil {
-		dlf.Close()
+	daemonPID, err := startDetachedDaemonCommand(exe, daemonArgs, rootDir, dlf)
+	_ = dlf.Close()
+	if err != nil {
 		fatalMsg(f.jsonOut, "launch background daemon failed: %v", err)
 	}
-	daemonPID := cmd.Process.Pid
-	_ = cmd.Process.Release()
-	_ = dlf.Close()
 
 	ctlDeadline := time.Now().Add(12 * time.Second)
 	var st SupervisorStatus
