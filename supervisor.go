@@ -145,6 +145,8 @@ type Supervisor struct {
 	appStartedAt         time.Time
 	appReadyAt           time.Time
 	appBannerSeen        bool
+	containerPortSeen    bool
+	httpProbeStreak      int
 	appExitCh            chan error
 	intentionalStop      bool
 	agentClient          *AgentClient
@@ -188,7 +190,8 @@ type Supervisor struct {
 var (
 	bannerURLRegex        = regexp.MustCompile(`http://localhost:(\d+)(/\S*)?`)
 	containerStartedRegex = regexp.MustCompile(`(?:Tomcat|Undertow|Jetty|Netty)\s+started\s+on\s+port(?:\(s\))?:?\s+(\d+)(?:[^\n]*?context\s+path\s+'([^']*)')?`)
-	startedAppLineRegex   = regexp.MustCompile(`Started\s+[A-Za-z0-9_.$]+\s+in\s+[0-9.]+\s+seconds`)
+	startedAppLineRegex   = regexp.MustCompile(`Started\s+[A-Za-z0-9_.$]+\s+in\s+[0-9.,]+\s+second`)
+	springBootJarRegex    = regexp.MustCompile(`^spring-boot-(\d+)\.(\d+)\.`)
 )
 
 func allocateFreeLocalPort() (int, error) {
@@ -935,6 +938,8 @@ func (s *Supervisor) restartJVM(classSnap map[string]*ClassMetadata) error {
 	s.appStartedAt = time.Now()
 	s.appReadyAt = time.Time{}
 	s.appBannerSeen = false
+	s.containerPortSeen = false
+	s.httpProbeStreak = 0
 	s.appExitCh = exitCh
 	s.intentionalStop = false
 	s.agentClient = nil
@@ -1020,6 +1025,36 @@ func (s *Supervisor) restartJVM(classSnap map[string]*ClassMetadata) error {
 	return fmt.Errorf("startup timed out after %s waiting for HTTP port %d", s.cfg.StartupTimeout, s.cfg.AppPort)
 }
 
+func detectSpringBootMajorMinor(jars []string) (major, minor int) {
+	for _, j := range jars {
+		base := filepath.Base(j)
+		if m := springBootJarRegex.FindStringSubmatch(base); len(m) >= 3 {
+			maj, _ := strconv.Atoi(m[1])
+			min, _ := strconv.Atoi(m[2])
+			return maj, min
+		}
+	}
+	return 0, 0
+}
+
+func hasEmbeddedWebContainerJar(jars []string) bool {
+	if len(jars) == 0 {
+		return true
+	}
+	for _, j := range jars {
+		lower := strings.ToLower(filepath.Base(j))
+		if strings.HasPrefix(lower, "tomcat-embed-core-") ||
+			strings.HasPrefix(lower, "jetty-server-") ||
+			strings.HasPrefix(lower, "undertow-core-") ||
+			strings.HasPrefix(lower, "reactor-netty-http-") ||
+			strings.HasPrefix(lower, "spring-boot-starter-web-") ||
+			strings.HasPrefix(lower, "spring-boot-starter-webflux-") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Supervisor) buildSpringAppArgs() []string {
 	if s.cfg.SkipMaven {
 		return append([]string{}, s.cfg.AppArgs...)
@@ -1035,17 +1070,29 @@ func (s *Supervisor) buildSpringAppArgs() []string {
 		return false
 	}
 
-	if !hasArg("--server.shutdown=") {
-		args = append(args, "--server.shutdown=graceful")
-	}
-	if !hasArg("--spring.lifecycle.timeout-per-shutdown-phase=") {
-		args = append(args, "--spring.lifecycle.timeout-per-shutdown-phase=15s")
+	s.mu.Lock()
+	sbMajor, sbMinor := detectSpringBootMajorMinor(s.thirdPartyJars)
+	s.mu.Unlock()
+
+	// Native server.shutdown=graceful was introduced in Spring Boot 2.3
+	supportsGracefulProp := sbMajor > 2 || (sbMajor == 2 && sbMinor >= 3) || sbMajor == 0
+	if supportsGracefulProp {
+		if !hasArg("--server.shutdown=") {
+			args = append(args, "--server.shutdown=graceful")
+		}
+		if !hasArg("--spring.lifecycle.timeout-per-shutdown-phase=") {
+			args = append(args, "--spring.lifecycle.timeout-per-shutdown-phase=15s")
+		}
 	}
 	if s.cfg.ExplicitPort && s.cfg.AppPort > 0 && !hasArg("--server.port=") {
 		args = append(args, fmt.Sprintf("--server.port=%d", s.cfg.AppPort))
 	}
 	if s.cfg.ExplicitCtxPath && s.cfg.ContextPath != "" && !hasArg("--server.servlet.context-path=") {
-		args = append(args, "--server.servlet.context-path="+s.cfg.ContextPath)
+		if sbMajor == 1 {
+			args = append(args, "--server.context-path="+s.cfg.ContextPath)
+		} else {
+			args = append(args, "--server.servlet.context-path="+s.cfg.ContextPath)
+		}
 	}
 	if s.cfg.NoNacosRegister && !hasArg("--spring.cloud.nacos.discovery.register-enabled=") {
 		args = append(args, "--spring.cloud.nacos.discovery.register-enabled=false")
@@ -1077,13 +1124,20 @@ func (s *Supervisor) probeAppReady() bool {
 	s.mu.Lock()
 	port := s.cfg.AppPort
 	bannerSeen := s.appBannerSeen
+	containerSeen := s.containerPortSeen
 	skipMaven := s.cfg.SkipMaven
+	hasWeb := skipMaven || hasEmbeddedWebContainerJar(s.thirdPartyJars)
+	agentReady := s.agentClient != nil
 	s.mu.Unlock()
 
+	// Pure non-web Spring Boot workers (e.g. MQ consumer / Batch / Dubbo with web-application-type=none)
+	if !hasWeb {
+		return bannerSeen && agentReady
+	}
 	if port <= 0 {
 		return false
 	}
-	if !skipMaven && !bannerSeen {
+	if !skipMaven && !bannerSeen && !containerSeen {
 		if !isTCPPortOpen("127.0.0.1", port, 250*time.Millisecond) {
 			return false
 		}
@@ -1093,6 +1147,9 @@ func (s *Supervisor) probeAppReady() bool {
 	client := &http.Client{Timeout: 800 * time.Millisecond}
 	resp, err := client.Get(probeURL)
 	if err != nil {
+		s.mu.Lock()
+		s.httpProbeStreak = 0
+		s.mu.Unlock()
 		return false
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -1101,9 +1158,13 @@ func (s *Supervisor) probeAppReady() bool {
 		return resp.StatusCode > 0
 	}
 	s.mu.Lock()
+	s.httpProbeStreak++
 	seen := s.appBannerSeen
+	streak := s.httpProbeStreak
 	s.mu.Unlock()
-	return seen && resp.StatusCode > 0
+	// Ready immediately once StartupInfoLogger banner is seen + HTTP responds, OR if banner was suppressed
+	// (e.g. logging.level.root=WARN / log-startup-info=false) once HTTP responds across 3 consecutive checks.
+	return resp.StatusCode > 0 && (seen || (agentReady && streak >= 3))
 }
 
 func (s *Supervisor) stopJVMGracefully() {
@@ -1175,6 +1236,7 @@ func (s *Supervisor) inspectJVMLine(line string) {
 	if m := containerStartedRegex.FindStringSubmatch(line); len(m) >= 2 {
 		if p, err := strconv.Atoi(m[1]); err == nil && p > 0 {
 			s.mu.Lock()
+			s.containerPortSeen = true
 			if s.cfg.AppPort != p {
 				s.cfg.AppPort = p
 				updated = true

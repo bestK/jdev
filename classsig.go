@@ -34,8 +34,14 @@ var componentAnnotationDescriptors = []string{
 	"Lorg/aspectj/lang/annotation/Aspect;",
 	"Ljakarta/inject/Named;",
 	"Ljakarta/inject/Singleton;",
+	"Ljakarta/persistence/Entity;",
+	"Ljakarta/servlet/annotation/WebFilter;",
+	"Ljakarta/servlet/annotation/WebServlet;",
 	"Ljavax/inject/Named;",
 	"Ljavax/inject/Singleton;",
+	"Ljavax/persistence/Entity;",
+	"Ljavax/servlet/annotation/WebFilter;",
+	"Ljavax/servlet/annotation/WebServlet;",
 }
 
 type cpEntry struct {

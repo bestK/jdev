@@ -994,3 +994,84 @@ public class Msg {
 		t.Fatalf("expected 0 global instances after shutdown, got %+v", rem)
 	}
 }
+
+func TestSpringBootCrossVersionCompatibility(t *testing.T) {
+	// 1. Version detection from classpath JARs across Spring Boot 1.x, 2.1, 2.3+, 3.x, 4.x
+	maj, min := detectSpringBootMajorMinor([]string{"/repo/spring-boot-1.5.22.RELEASE.jar"})
+	if maj != 1 || min != 5 {
+		t.Fatalf("expected 1.5, got %d.%d", maj, min)
+	}
+	maj, min = detectSpringBootMajorMinor([]string{"/repo/spring-boot-2.1.9.RELEASE.jar"})
+	if maj != 2 || min != 1 {
+		t.Fatalf("expected 2.1, got %d.%d", maj, min)
+	}
+	maj, min = detectSpringBootMajorMinor([]string{"/repo/spring-boot-3.4.1.jar"})
+	if maj != 3 || min != 4 {
+		t.Fatalf("expected 3.4, got %d.%d", maj, min)
+	}
+
+	// 2. Container startup log regex across Spring Boot 1.x, 2.x, 3.2+/4.x, Tomcat, Jetty, Undertow, WebFlux Netty
+	logSamples := []struct {
+		line string
+		port string
+		ctx  string
+	}{
+		{"Tomcat started on port(s): 8081 (http)", "8081", ""},
+		{"Tomcat started on port(s): 8082 (http) with context path '/v2'", "8082", "/v2"},
+		{"Tomcat started on port 8083 (http) with context path '/v3'", "8083", "/v3"},
+		{"Netty started on port 8084 (http)", "8084", ""},
+		{"Undertow started on port(s) 8085 (http) with context path ''", "8085", ""},
+		{"Jetty started on port(s) 8086 (http/1.1) with context path '/api'", "8086", "/api"},
+	}
+	for _, tc := range logSamples {
+		m := containerStartedRegex.FindStringSubmatch(tc.line)
+		if len(m) < 2 || m[1] != tc.port || m[2] != tc.ctx {
+			t.Fatalf("containerStartedRegex(%q) => %v, want port=%s ctx=%q", tc.line, m, tc.port, tc.ctx)
+		}
+	}
+
+	// 3. StartupInfoLogger across locales & Spring Boot 1.x -> 3.4+/4.x
+	for _, banner := range []string{
+		"Started Application in 3.421 seconds (JVM running for 4.01)",
+		"Started DemoApp in 0,85 seconds (process running for 1,12)",
+		"Started FastApp in 1 second",
+	} {
+		if !startedAppLineRegex.MatchString(banner) {
+			t.Fatalf("startedAppLineRegex failed to match %q", banner)
+		}
+	}
+
+	// 4. Spring Boot 3.x parent POM auto-infers Java 17+ even without explicit <java.version>
+	tmp := t.TempDir()
+	sb3Pom := `<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.4.1</version>
+    </parent>
+    <artifactId>sb3-demo</artifactId>
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <mainClass>com.example.Sb3App</mainClass>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>`
+	if err := os.WriteFile(filepath.Join(tmp, "pom.xml"), []byte(sb3Pom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	layout, err := DiscoverProjectLayout(tmp, "", "")
+	if err != nil {
+		t.Fatalf("DiscoverProjectLayout(sb3): %v", err)
+	}
+	if layout.TargetJDKMajor != 17 || layout.StrictJDKMajor {
+		t.Fatalf("expected TargetJDKMajor=17 (non-strict upward-compatible for Java 21+), got major=%d strict=%v",
+			layout.TargetJDKMajor, layout.StrictJDKMajor)
+	}
+}

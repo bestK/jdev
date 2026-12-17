@@ -27,6 +27,11 @@ type ProjectLayout struct {
 }
 
 type pomXML struct {
+	Parent struct {
+		GroupID    string `xml:"groupId"`
+		ArtifactID string `xml:"artifactId"`
+		Version    string `xml:"version"`
+	} `xml:"parent"`
 	ArtifactID string   `xml:"artifactId"`
 	Packaging  string   `xml:"packaging"`
 	Modules    []string `xml:"modules>module"`
@@ -321,7 +326,11 @@ func detectTargetJDKMajor(rootDir string, rootPom *pomXML, mods []pomModuleEntry
 	if strictLegacy8 {
 		return 8, true
 	}
-	if sbVer := resolvePropValue(props["spring-boot.version"], props); strings.HasPrefix(sbVer, "3.") || strings.HasPrefix(sbVer, "4.") {
+	sbVer := resolvePropValue(props["spring-boot.version"], props)
+	if sbVer == "" && (rootPom.Parent.ArtifactID == "spring-boot-starter-parent" || rootPom.Parent.ArtifactID == "spring-boot-dependencies") {
+		sbVer = resolvePropValue(rootPom.Parent.Version, props)
+	}
+	if strings.HasPrefix(sbVer, "3.") || strings.HasPrefix(sbVer, "4.") {
 		return 17, false
 	}
 	return 0, false
@@ -420,7 +429,7 @@ func scanModuleForMainClass(rootDir, modRel string) string {
 
 var (
 	propPortRegex    = regexp.MustCompile(`(?m)^\s*server\.port\s*=\s*(\d+)`)
-	propCtxPathRegex = regexp.MustCompile(`(?m)^\s*server\.servlet\.context-path\s*=\s*(\S+)`)
+	propCtxPathRegex = regexp.MustCompile(`(?m)^\s*(?:server\.servlet\.context-path|server\.context-path|server\.contextPath|spring\.webflux\.base-path)\s*=\s*(\S+)`)
 )
 
 func discoverServerConfig(rootDir, entryMod string) (port int, contextPath string) {
@@ -524,8 +533,8 @@ func parseYAMLServerSection(text string) (port int, contextPath string) {
 				port = p
 			}
 		}
-		if inServlet && strings.HasPrefix(trimmed, "context-path:") {
-			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "context-path:"))
+		if strings.HasPrefix(trimmed, "context-path:") || strings.HasPrefix(trimmed, "contextPath:") {
+			val := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trimmed, "context-path:"), "contextPath:"))
 			if idx := strings.IndexByte(val, '#'); idx >= 0 {
 				val = strings.TrimSpace(val[:idx])
 			}
