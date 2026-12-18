@@ -1220,14 +1220,50 @@ func (s *Supervisor) stopJVMGracefully() {
 	}
 }
 
+const maxRetainedLogLineBytes = 256 * 1024
+
 func (s *Supervisor) streamPipe(r io.Reader, gen int64) {
-	scanner := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
+	reader := bufio.NewReaderSize(r, 64*1024)
+	var lineBuf strings.Builder
+	truncatedBytes := 0
+
+	flushLine := func() {
+		line := strings.TrimRight(lineBuf.String(), "\r\n")
+		if truncatedBytes > 0 {
+			line = fmt.Sprintf("%s ... [jdev truncated %d bytes]", line, truncatedBytes)
+		}
+		lineBuf.Reset()
+		truncatedBytes = 0
 		s.inspectJVMLine(line)
 		s.appendLog("jvm", gen, line)
+	}
+
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(chunk) > 0 {
+			if lineBuf.Len() < maxRetainedLogLineBytes {
+				remain := maxRetainedLogLineBytes - lineBuf.Len()
+				if len(chunk) <= remain {
+					lineBuf.Write(chunk)
+				} else {
+					lineBuf.Write(chunk[:remain])
+					truncatedBytes += len(chunk) - remain
+				}
+			} else {
+				truncatedBytes += len(chunk)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err == nil {
+			flushLine()
+			continue
+		}
+		if lineBuf.Len() > 0 || truncatedBytes > 0 {
+			flushLine()
+		}
+		return
 	}
 }
 

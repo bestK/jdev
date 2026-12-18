@@ -1075,3 +1075,37 @@ func TestSpringBootCrossVersionCompatibility(t *testing.T) {
 			layout.TargetJDKMajor, layout.StrictJDKMajor)
 	}
 }
+
+func TestStreamPipe_HandlesMultiMegabyteSingleLineWithoutStalling(t *testing.T) {
+	t.Setenv("JDEV_HOME", t.TempDir())
+	s := &Supervisor{
+		cfg:          SupervisorConfig{RootDir: t.TempDir()},
+		layout:       &ProjectLayout{ProjectName: "demo", EntryModule: "."},
+		instanceID:   "demo@12345678:default",
+		instanceName: "default",
+		jdkInfo:      &JDKInfo{Major: 8, VersionRaw: "1.8.0_181"},
+		logRing:      make([]LogEntry, 0, 16),
+		logMax:       16,
+	}
+	hugeLine := strings.Repeat("A", 3*1024*1024) // 3 MB single line (exceeds old 1 MB bufio.Scanner cap)
+	input := "line-before\r\n" + hugeLine + "\n" + "Tomcat started on port 9091 (http) with context path '/ok'\nline-after\n"
+	s.streamPipe(strings.NewReader(input), 1)
+
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if len(s.logRing) != 4 {
+		t.Fatalf("expected 4 log entries (must continue reading after 3MB line), got %d", len(s.logRing))
+	}
+	if s.logRing[0].Line != "line-before" {
+		t.Fatalf("unexpected first line: %q", s.logRing[0].Line)
+	}
+	if !strings.Contains(s.logRing[1].Line, "[jdev truncated ") {
+		t.Fatalf("expected huge line to be cleanly truncated marker, len=%d", len(s.logRing[1].Line))
+	}
+	if s.logRing[3].Line != "line-after" {
+		t.Fatalf("expected final line after huge line, got %q", s.logRing[3].Line)
+	}
+	if !s.containerPortSeen || s.cfg.AppPort != 9091 {
+		t.Fatalf("expected inspectJVMLine to keep working after huge line, got portSeen=%v port=%d", s.containerPortSeen, s.cfg.AppPort)
+	}
+}
