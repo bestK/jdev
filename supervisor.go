@@ -952,6 +952,15 @@ func (s *Supervisor) generationLogs(gen int64) []string {
 }
 
 func (s *Supervisor) restartJVM(classSnap map[string]*ClassMetadata) error {
+	if !s.cfg.SkipMaven && s.cfg.MainClass != "" {
+		s.mu.Lock()
+		staged := append([]string{}, s.stagedClassDirs...)
+		s.mu.Unlock()
+		if !mainClassExistsInDirs(s.cfg.MainClass, staged) {
+			return fmt.Errorf("main class %s not found in staged class directories; refusing to restart JVM", s.cfg.MainClass)
+		}
+	}
+
 	s.stopJVMGracefully()
 
 	token := randomTokenHex(12)

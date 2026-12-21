@@ -1294,3 +1294,57 @@ public class FlakyBootApp {
 		t.Fatalf("expected exactly 2 boot attempts (1 failed + 1 recovered), got %d", count)
 	}
 }
+
+func TestSyncClassesToInstanceDirPreservesStagedOnMissingMainOrEmptyModule(t *testing.T) {
+	root := t.TempDir()
+	instanceDir := filepath.Join(root, ".jdev", "instances", "app-web")
+	layout := &ProjectLayout{
+		RootDir:     root,
+		EntryModule: "app-web",
+		Modules:     []string{"app-core", "app-web"},
+		MainClass:   "demo.Application",
+	}
+
+	coreSrc := filepath.Join(root, "app-core", "target", "classes", "demo", "Core.class")
+	webMain := filepath.Join(root, "app-web", "target", "classes", "demo", "Application.class")
+	webRes := filepath.Join(root, "app-web", "target", "classes", "application.yml")
+	if err := os.MkdirAll(filepath.Dir(coreSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(webMain), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(coreSrc, []byte("core-bytes"), 0o644)
+	_ = os.WriteFile(webMain, []byte("main-bytes"), 0o644)
+	_ = os.WriteFile(webRes, []byte("server:\n  port: 8080\n"), 0o644)
+
+	staged, err := SyncClassesToInstanceDir(layout, instanceDir)
+	if err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	if len(staged) != 2 {
+		t.Fatalf("expected 2 staged dirs, got %d", len(staged))
+	}
+
+	stagedMain := filepath.Join(instanceDir, "classes", "app-web", "demo", "Application.class")
+	stagedCore := filepath.Join(instanceDir, "classes", "app-core", "demo", "Core.class")
+
+	// Simulate external failed mvn compile leaving only resource files in app-web/target/classes.
+	_ = os.Remove(webMain)
+	if _, err := SyncClassesToInstanceDir(layout, instanceDir); err == nil {
+		t.Fatal("expected sync error when main class is missing from target/classes")
+	}
+	if _, err := os.Stat(stagedMain); err != nil {
+		t.Fatalf("expected previously staged main class to be preserved, got: %v", err)
+	}
+
+	// Restore main class, then simulate external wipe of upstream app-core .class files.
+	_ = os.WriteFile(webMain, []byte("main-bytes"), 0o644)
+	_ = os.Remove(coreSrc)
+	if _, err := SyncClassesToInstanceDir(layout, instanceDir); err == nil {
+		t.Fatal("expected sync error when upstream module target/classes loses all .class files")
+	}
+	if _, err := os.Stat(stagedCore); err != nil {
+		t.Fatalf("expected previously staged core class to be preserved, got: %v", err)
+	}
+}

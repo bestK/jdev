@@ -287,13 +287,66 @@ func explicitNameOr(s, def string) string {
 	return def
 }
 
+func mainClassExistsInDirs(mainClass string, dirs []string) bool {
+	if strings.TrimSpace(mainClass) == "" {
+		return true
+	}
+	rel := filepath.FromSlash(strings.ReplaceAll(strings.TrimSpace(mainClass), ".", "/") + ".class")
+	for _, dir := range dirs {
+		if st, err := os.Stat(filepath.Join(dir, rel)); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func dirHasClassFiles(dir string) bool {
+	found := false
+	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(info.Name(), ".class") {
+			found = true
+			return io.EOF
+		}
+		return nil
+	})
+	return found
+}
+
 // SyncClassesToInstanceDir incrementally mirrors each module's target/classes into
 // .jdev/instances/<instanceName>/classes/<module> so multiple concurrent Java versions
 // (e.g. Java 8 and Java 21) in the same workspace never corrupt each other's loaded bytecode
 // and running JVMs on Windows never hold locks on Maven's target/classes output directory.
+// It validates that MainClass exists and refuses to wipe previously staged .class files
+// when an external Maven build leaves a module's target/classes empty of bytecode.
 func SyncClassesToInstanceDir(layout *ProjectLayout, instanceDir string) ([]string, error) {
 	baseStage := filepath.Join(instanceDir, "classes")
+	srcDirs := make([]string, 0, len(layout.Modules))
+	for i := len(layout.Modules) - 1; i >= 0; i-- {
+		mod := layout.Modules[i]
+		srcDirs = append(srcDirs, filepath.Join(moduleDirPath(layout.RootDir, mod), "target", "classes"))
+	}
+
+	if layout.MainClass != "" && !mainClassExistsInDirs(layout.MainClass, srcDirs) {
+		return nil, fmt.Errorf("main class %s not found in target/classes (external Maven build may have cleaned or failed); preserving staged bytecode", layout.MainClass)
+	}
+
 	stagedDirs := make([]string, 0, len(layout.Modules))
+	// Check every module before mirroring/pruning any staged directory so a partial external wipe is rejected atomically.
+	for i := len(layout.Modules) - 1; i >= 0; i-- {
+		mod := layout.Modules[i]
+		modSlug := mod
+		if modSlug == "." || modSlug == "" {
+			modSlug = "_root"
+		}
+		srcDir := filepath.Join(moduleDirPath(layout.RootDir, mod), "target", "classes")
+		dstDir := filepath.Join(baseStage, filepath.FromSlash(modSlug))
+		if dirHasClassFiles(dstDir) && !dirHasClassFiles(srcDir) {
+			return nil, fmt.Errorf("module %s target/classes has no .class files while staged classes exist; preserving staged bytecode", modSlug)
+		}
+	}
 
 	// Reverse order so entry/web module precedes upstream modules on classpath
 	for i := len(layout.Modules) - 1; i >= 0; i-- {
