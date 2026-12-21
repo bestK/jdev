@@ -1,36 +1,44 @@
 package jdev.agent;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.instrument.ClassDefinition;
 import java.lang.instrument.Instrumentation;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
-import java.net.InetSocketAddress;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.Executors;
 
 /**
  * Lightweight zero-dependency Java Agent (Java 8 through 25+) for:
  * 1. Atomic in-place bytecode HotSwap via Instrumentation.redefineClasses
  * 2. Low-overhead per-thread CPU + stack sampling to detect NIO Selector empty-poll spin bugs
  * 3. Reliable headless graceful shutdown via System.exit(0) -> JVM ShutdownHooks / Spring @PreDestroy
+ *
+ * Uses a pure blocking java.net.ServerSocket (no com.sun.net.httpserver / no NIO Selector)
+ * so the agent itself never allocates a WindowsSelectorImpl loopback pipe or triggers JDK 8
+ * selector empty-poll spin bugs, and works even on minimal jlink runtimes without jdk.httpserver.
  */
 public final class DevHotSwapAgent {
+    private static final int MAX_HEADER_COUNT = 64;
+    private static final int MAX_LINE_BYTES = 8192;
+    private static final int MAX_BODY_BYTES = 4 * 1024 * 1024;
+    private static final int SOCKET_TIMEOUT_MS = 5000;
+
     private static volatile Instrumentation instrumentation;
     private static volatile String secretToken = "";
     private static volatile String appPackagePrefix = "";
@@ -63,19 +71,14 @@ public final class DevHotSwapAgent {
         }
 
         try {
-            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", requestedPort), 16);
-            server.setExecutor(Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "jdev-hotswap-agent");
-                t.setDaemon(true);
-                return t;
-            }));
-            server.createContext("/ping", DevHotSwapAgent::handlePing);
-            server.createContext("/redefine", DevHotSwapAgent::handleRedefine);
-            server.createContext("/diag", DevHotSwapAgent::handleDiag);
-            server.createContext("/shutdown", DevHotSwapAgent::handleShutdown);
-            server.start();
+            final ServerSocket server = new ServerSocket(
+                    requestedPort, 16, InetAddress.getByName("127.0.0.1"));
+            int boundPort = server.getLocalPort();
 
-            int boundPort = server.getAddress().getPort();
+            Thread acceptThread = new Thread(() -> acceptLoop(server), "jdev-hotswap-agent");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+
             if (portFile != null && !portFile.isEmpty()) {
                 writePortFile(portFile, boundPort);
             }
@@ -84,59 +87,167 @@ public final class DevHotSwapAgent {
         }
     }
 
-    private static boolean checkAuth(HttpExchange ex) throws IOException {
-        if (!secretToken.isEmpty()) {
-            String got = ex.getRequestHeaders().getFirst("X-Jdev-Token");
-            if (!secretToken.equals(got)) {
-                reply(ex, 403, "FORBIDDEN\n");
-                return false;
+    private static void acceptLoop(ServerSocket server) {
+        while (!server.isClosed()) {
+            Socket sock = null;
+            try {
+                sock = server.accept();
+                handleConnection(sock);
+            } catch (IOException e) {
+                if (server.isClosed()) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (sock != null) {
+                    try {
+                        sock.close();
+                    } catch (IOException ignored) {
+                    }
+                }
             }
         }
-        return true;
     }
 
-    private static void handlePing(HttpExchange ex) throws IOException {
-        if (!checkAuth(ex)) {
+    private static void handleConnection(Socket sock) throws IOException {
+        sock.setSoTimeout(SOCKET_TIMEOUT_MS);
+        BufferedInputStream in = new BufferedInputStream(sock.getInputStream(), 8192);
+        OutputStream out = sock.getOutputStream();
+
+        String requestLine = readHttpLine(in);
+        if (requestLine == null || requestLine.isEmpty()) {
             return;
         }
+        String[] parts = requestLine.split(" ");
+        if (parts.length < 2) {
+            writeResponse(out, 400, "BAD_REQUEST\n");
+            return;
+        }
+        String method = parts[0].trim();
+        String rawPath = parts[1].trim();
+        int qIdx = rawPath.indexOf('?');
+        String path = qIdx >= 0 ? rawPath.substring(0, qIdx) : rawPath;
+
+        Map<String, String> headers = new HashMap<>();
+        int headerCount = 0;
+        String line;
+        while ((line = readHttpLine(in)) != null && !line.isEmpty()) {
+            if (++headerCount > MAX_HEADER_COUNT) {
+                writeResponse(out, 431, "HEADER_FIELDS_TOO_LARGE\n");
+                return;
+            }
+            int colon = line.indexOf(':');
+            if (colon > 0) {
+                String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                String val = line.substring(colon + 1).trim();
+                headers.put(name, val);
+            }
+        }
+
+        int contentLength = 0;
+        if (headers.containsKey("content-length")) {
+            try {
+                contentLength = Integer.parseInt(headers.get("content-length"));
+            } catch (NumberFormatException e) {
+                writeResponse(out, 400, "BAD_CONTENT_LENGTH\n");
+                return;
+            }
+            if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
+                writeResponse(out, 413, "PAYLOAD_TOO_LARGE\n");
+                return;
+            }
+        }
+
+        byte[] body = contentLength > 0 ? readExactBytes(in, contentLength) : new byte[0];
+
+        if (!secretToken.isEmpty()) {
+            String got = headers.get("x-jdev-token");
+            if (!secretToken.equals(got)) {
+                writeResponse(out, 403, "FORBIDDEN\n");
+                return;
+            }
+        }
+
+        if ("/ping".equals(path)) {
+            handlePing(out);
+        } else if ("/redefine".equals(path)) {
+            handleRedefine(method, body, out);
+        } else if ("/diag".equals(path)) {
+            handleDiag(out);
+        } else if ("/shutdown".equals(path)) {
+            handleShutdown(method, out);
+        } else {
+            writeResponse(out, 404, "NOT_FOUND\n");
+        }
+    }
+
+    private static String readHttpLine(InputStream in) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(128);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') {
+                break;
+            }
+            if (b == '\r') {
+                continue;
+            }
+            if (bos.size() >= MAX_LINE_BYTES) {
+                throw new IOException("HTTP line exceeds limit");
+            }
+            bos.write(b);
+        }
+        if (b == -1 && bos.size() == 0) {
+            return null;
+        }
+        return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static byte[] readExactBytes(InputStream in, int length) throws IOException {
+        byte[] buf = new byte[length];
+        int offset = 0;
+        while (offset < length) {
+            int n = in.read(buf, offset, length - offset);
+            if (n == -1) {
+                throw new IOException("Unexpected EOF while reading HTTP body");
+            }
+            offset += n;
+        }
+        return buf;
+    }
+
+    private static void handlePing(OutputStream out) throws IOException {
         String runtimeName = ManagementFactory.getRuntimeMXBean().getName();
         int loaded = instrumentation != null ? instrumentation.getAllLoadedClasses().length : 0;
-        reply(ex, 200, "OK\t" + runtimeName + "\t" + loaded + "\n");
+        writeResponse(out, 200, "OK\t" + runtimeName + "\t" + loaded + "\n");
     }
 
-    private static void handleRedefine(HttpExchange ex) throws IOException {
-        if (!checkAuth(ex)) {
-            return;
-        }
-        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
-            reply(ex, 405, "METHOD_NOT_ALLOWED\n");
+    private static void handleRedefine(String method, byte[] bodyBytes, OutputStream out) throws IOException {
+        if (!"POST".equalsIgnoreCase(method)) {
+            writeResponse(out, 405, "METHOD_NOT_ALLOWED\n");
             return;
         }
         if (instrumentation == null || !instrumentation.isRedefineClassesSupported()) {
-            reply(ex, 409, "NEEDS_RESTART\tInstrumentation redefineClasses not supported\n");
+            writeResponse(out, 409, "NEEDS_RESTART\tInstrumentation redefineClasses not supported\n");
             return;
         }
 
+        String text = new String(bodyBytes, StandardCharsets.UTF_8);
         List<String[]> entries = new ArrayList<>();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(ex.getRequestBody(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                line = line.trim();
-                if (line.isEmpty()) {
-                    continue;
-                }
-                int tab = line.indexOf('\t');
-                if (tab <= 0 || tab >= line.length() - 1) {
-                    reply(ex, 400, "BAD_REQUEST\tInvalid line: " + line + "\n");
-                    return;
-                }
-                entries.add(new String[] {line.substring(0, tab), line.substring(tab + 1)});
+        for (String rawLine : text.split("\n")) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) {
+                continue;
             }
+            int tab = line.indexOf('\t');
+            if (tab <= 0 || tab >= line.length() - 1) {
+                writeResponse(out, 400, "BAD_REQUEST\tInvalid line: " + line + "\n");
+                return;
+            }
+            entries.add(new String[] {line.substring(0, tab), line.substring(tab + 1)});
         }
 
         if (entries.isEmpty()) {
-            reply(ex, 200, "OK\t0\t0\n");
+            writeResponse(out, 200, "OK\t0\t0\n");
             return;
         }
 
@@ -165,7 +276,7 @@ public final class DevHotSwapAgent {
                 }
                 for (Class<?> target : targets) {
                     if (!instrumentation.isModifiableClass(target)) {
-                        reply(ex, 409, "NEEDS_RESTART\tUnmodifiable class: " + className + "\n");
+                        writeResponse(out, 409, "NEEDS_RESTART\tUnmodifiable class: " + className + "\n");
                         return;
                     }
                     definitions.add(new ClassDefinition(target, bytecode));
@@ -176,18 +287,15 @@ public final class DevHotSwapAgent {
             if (!definitions.isEmpty()) {
                 instrumentation.redefineClasses(definitions.toArray(new ClassDefinition[0]));
             }
-            reply(ex, 200, "OK\t" + redefinedClasses + "\t" + unloadedCount + "\n");
+            writeResponse(out, 200, "OK\t" + redefinedClasses + "\t" + unloadedCount + "\n");
         } catch (Throwable t) {
             String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() == null ? "" : t.getMessage());
             msg = msg.replace('\r', ' ').replace('\n', ' ');
-            reply(ex, 409, "NEEDS_RESTART\t" + msg + "\n");
+            writeResponse(out, 409, "NEEDS_RESTART\t" + msg + "\n");
         }
     }
 
-    private static void handleDiag(HttpExchange ex) throws IOException {
-        if (!checkAuth(ex)) {
-            return;
-        }
+    private static void handleDiag(OutputStream out) throws IOException {
         ThreadMXBean tmx = ManagementFactory.getThreadMXBean();
         long[] ids = tmx.getAllThreadIds();
         ThreadInfo[] infos = tmx.getThreadInfo(ids, 24);
@@ -260,18 +368,15 @@ public final class DevHotSwapAgent {
                     .append('\n');
         }
         String header = "NOW\t" + nowNanos + "\t" + activeBizThreads + "\n";
-        reply(ex, 200, header + sb.toString());
+        writeResponse(out, 200, header + sb.toString());
     }
 
-    private static void handleShutdown(HttpExchange ex) throws IOException {
-        if (!checkAuth(ex)) {
+    private static void handleShutdown(String method, OutputStream out) throws IOException {
+        if (!"POST".equalsIgnoreCase(method)) {
+            writeResponse(out, 405, "METHOD_NOT_ALLOWED\n");
             return;
         }
-        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
-            reply(ex, 405, "METHOD_NOT_ALLOWED\n");
-            return;
-        }
-        reply(ex, 200, "SHUTTING_DOWN\n");
+        writeResponse(out, 200, "SHUTTING_DOWN\n");
         Thread exitThread = new Thread(() -> {
             try {
                 Thread.sleep(60L);
@@ -328,12 +433,37 @@ public final class DevHotSwapAgent {
         return map;
     }
 
-    private static void reply(HttpExchange ex, int code, String body) throws IOException {
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        ex.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
-        ex.sendResponseHeaders(code, bytes.length);
-        try (OutputStream os = ex.getResponseBody()) {
-            os.write(bytes);
+    private static String reasonPhrase(int code) {
+        switch (code) {
+            case 200:
+                return "OK";
+            case 400:
+                return "Bad Request";
+            case 403:
+                return "Forbidden";
+            case 404:
+                return "Not Found";
+            case 405:
+                return "Method Not Allowed";
+            case 409:
+                return "Conflict";
+            case 413:
+                return "Payload Too Large";
+            case 431:
+                return "Request Header Fields Too Large";
+            default:
+                return "Error";
         }
+    }
+
+    private static void writeResponse(OutputStream out, int code, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        String header = "HTTP/1.1 " + code + " " + reasonPhrase(code) + "\r\n"
+                + "Content-Type: text/plain; charset=utf-8\r\n"
+                + "Content-Length: " + bytes.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(header.getBytes(StandardCharsets.US_ASCII));
+        out.write(bytes);
+        out.flush();
     }
 }

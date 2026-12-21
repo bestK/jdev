@@ -1109,3 +1109,188 @@ func TestStreamPipe_HandlesMultiMegabyteSingleLineWithoutStalling(t *testing.T) 
 		t.Fatalf("expected inspectJVMLine to keep working after huge line, got portSeen=%v port=%d", s.containerPortSeen, s.cfg.AppPort)
 	}
 }
+
+func TestAgentBlockingServerSocket_NoNIOSelectorThread_RealJDK8(t *testing.T) {
+	t.Setenv("JDEV_HOME", t.TempDir())
+	jdkInfo, err := ResolveJDKHome("", 8, true)
+	if err != nil {
+		t.Skipf("JDK 8 not available: %v", err)
+	}
+
+	tmp := t.TempDir()
+	classesDir := filepath.Join(tmp, "classes")
+	appPort := getFreeTCPPort(t)
+
+	// App itself uses pure blocking ServerSocket too, so if ANY NIO Selector / HttpServer
+	// thread exists in the JVM, it would have come from DevHotSwapAgent.
+	compileJavaFiles(t, jdkInfo.Home, classesDir, map[string]string{
+		"blocking/PlainServer.java": `package blocking;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+public class PlainServer {
+    public static void main(String[] args) throws Exception {
+        int port = Integer.parseInt(args[0]);
+        ServerSocket ss = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
+        while (true) {
+            try (Socket s = ss.accept()) {
+                byte[] body = "OK".getBytes(StandardCharsets.UTF_8);
+                String resp = "HTTP/1.1 200 OK\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n";
+                OutputStream os = s.getOutputStream();
+                os.write(resp.getBytes(StandardCharsets.US_ASCII));
+                os.write(body);
+                os.flush();
+            } catch (Throwable ignored) {}
+        }
+    }
+}`,
+	})
+
+	sup, err := NewSupervisor(SupervisorConfig{
+		RootDir:        tmp,
+		JDKHome:        jdkInfo.Home,
+		JavaVersion:    8,
+		MainClass:      "blocking.PlainServer",
+		AppPort:        appPort,
+		ExplicitPort:   true,
+		AppArgs:        []string{fmt.Sprintf("%d", appPort)},
+		ExtraClasspath: []string{classesDir},
+		SkipMaven:      true,
+		StartupTimeout: 20 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor: %v", err)
+	}
+	defer sup.Shutdown()
+
+	if err := sup.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := sup.WaitUntilSettled(20 * time.Second); err != nil {
+		t.Fatalf("WaitUntilSettled: %v", err)
+	}
+
+	sup.mu.Lock()
+	agent := sup.agentClient
+	sup.mu.Unlock()
+	if agent == nil {
+		t.Fatalf("expected agentClient to be bound")
+	}
+	diag, err := agent.Diag()
+	if err != nil {
+		t.Fatalf("agent.Diag: %v", err)
+	}
+	for _, th := range diag.Threads {
+		if strings.Contains(th.TopStackTrace, "sun.net.httpserver.ServerImpl") {
+			t.Fatalf("DevHotSwapAgent must not use com.sun.net.httpserver (found thread %q: %s)", th.Name, th.TopStackTrace)
+		}
+		if strings.Contains(th.TopStackTrace, "WindowsSelectorImpl") || th.SelectorSpin {
+			t.Fatalf("unexpected NIO Selector thread in pure blocking JVM: %q (%s)", th.Name, th.TopStackTrace)
+		}
+	}
+}
+
+func TestSupervisor_TransientLoopbackStartupRetry_RealJDK8(t *testing.T) {
+	t.Setenv("JDEV_HOME", t.TempDir())
+	jdkInfo, err := ResolveJDKHome("", 8, true)
+	if err != nil {
+		t.Skipf("JDK 8 not available: %v", err)
+	}
+
+	tmp := t.TempDir()
+	classesDir := filepath.Join(tmp, "classes")
+	attemptFile := filepath.Join(tmp, "attempts.txt")
+	appPort := getFreeTCPPort(t)
+
+	compileJavaFiles(t, jdkInfo.Home, classesDir, map[string]string{
+		"flaky/FlakyBootApp.java": `package flaky;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+public class FlakyBootApp {
+    public static void main(String[] args) throws Exception {
+        int port = Integer.parseInt(args[0]);
+        File marker = new File(args[1]);
+        boolean firstAttempt = !marker.exists();
+        try (FileOutputStream out = new FileOutputStream(marker, true)) {
+            out.write(("run\n").getBytes(StandardCharsets.UTF_8));
+        }
+        if (firstAttempt) {
+            // Simulate Spring Boot failing on Windows loopback pipe refusal while a non-daemon
+            // thread keeps the failed JVM process lingering (exactly like Nacos threads).
+            System.out.println("ERROR 1234 --- [main] o.s.boot.SpringApplication : Application run failed");
+            System.out.println("Caused by: java.io.IOException: Unable to establish loopback connection");
+            System.out.println("Caused by: java.net.SocketException: Permission denied: connect");
+            System.out.flush();
+            Thread linger = new Thread(() -> {
+                try { Thread.sleep(60000L); } catch (InterruptedException ignored) {}
+            }, "lingering-non-daemon");
+            linger.setDaemon(false);
+            linger.start();
+            return;
+        }
+        ServerSocket ss = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
+        while (true) {
+            try (Socket s = ss.accept()) {
+                byte[] body = "RECOVERED_OK".getBytes(StandardCharsets.UTF_8);
+                String resp = "HTTP/1.1 200 OK\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n";
+                OutputStream os = s.getOutputStream();
+                os.write(resp.getBytes(StandardCharsets.US_ASCII));
+                os.write(body);
+                os.flush();
+            } catch (Throwable ignored) {}
+        }
+    }
+}`,
+	})
+
+	startAt := time.Now()
+	sup, err := NewSupervisor(SupervisorConfig{
+		RootDir:             tmp,
+		JDKHome:             jdkInfo.Home,
+		JavaVersion:         8,
+		MainClass:           "flaky.FlakyBootApp",
+		AppPort:             appPort,
+		ExplicitPort:        true,
+		AppArgs:             []string{fmt.Sprintf("%d", appPort), attemptFile},
+		ExtraClasspath:      []string{classesDir},
+		SkipMaven:           true,
+		StartupTimeout:      25 * time.Second,
+		StartupRetryCount:   2,
+		StartupRetryBackoff: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor: %v", err)
+	}
+	defer sup.Shutdown()
+
+	if err := sup.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	st, err := sup.WaitUntilSettled(20 * time.Second)
+	if err != nil {
+		t.Fatalf("expected transient startup failure to auto-retry and recover, got err: %v", err)
+	}
+	elapsed := time.Since(startAt)
+	if st.State != StateReady || !st.Ready {
+		t.Fatalf("expected READY after retry, got state=%s ready=%v", st.State, st.Ready)
+	}
+	if elapsed >= 20*time.Second {
+		t.Fatalf("expected early detection of Application run failed (far below 25s StartupTimeout), took %s", elapsed)
+	}
+	if got := httpGetString(t, fmt.Sprintf("http://127.0.0.1:%d/actuator/health", appPort)); got != "RECOVERED_OK" {
+		t.Fatalf("expected RECOVERED_OK, got %q", got)
+	}
+	rawAttempts, _ := os.ReadFile(attemptFile)
+	if count := strings.Count(string(rawAttempts), "run"); count != 2 {
+		t.Fatalf("expected exactly 2 boot attempts (1 failed + 1 recovered), got %d", count)
+	}
+}

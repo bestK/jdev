@@ -42,17 +42,23 @@ type AgentDiagSnapshot struct {
 }
 
 type AgentClient struct {
-	Port  int
-	Token string
-	http  *http.Client
+	Port      int
+	Token     string
+	transport *http.Transport
+	http      *http.Client
 }
 
 func NewAgentClient(port int, token string) *AgentClient {
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+	}
 	return &AgentClient{
-		Port:  port,
-		Token: token,
+		Port:      port,
+		Token:     token,
+		transport: tr,
 		http: &http.Client{
-			Timeout: 5 * time.Second,
+			Transport: tr,
+			Timeout:   5 * time.Second,
 		},
 	}
 }
@@ -204,7 +210,10 @@ func (c *AgentClient) do(method, path string, body []byte, timeout time.Duration
 	}
 	client := c.http
 	if timeout > 0 {
-		client = &http.Client{Timeout: timeout}
+		client = &http.Client{
+			Transport: c.transport,
+			Timeout:   timeout,
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {

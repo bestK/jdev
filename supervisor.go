@@ -56,10 +56,12 @@ type SupervisorConfig struct {
 	SkipMaven         bool
 	WatchPollInterval time.Duration
 	DebounceWindow    time.Duration
-	ShutdownTimeout   time.Duration
-	StartupTimeout    time.Duration
-	ForegroundEcho    bool
-	Watchdog          WatchdogConfig
+	ShutdownTimeout     time.Duration
+	StartupTimeout      time.Duration
+	StartupRetryCount   int           // Transient startup failure retries (0 = default 2, <0 = disabled)
+	StartupRetryBackoff time.Duration // Base backoff between transient startup retries (default 3s)
+	ForegroundEcho      bool
+	Watchdog            WatchdogConfig
 }
 
 type LogEntry struct {
@@ -144,6 +146,7 @@ type Supervisor struct {
 	appPID               int
 	appStartedAt         time.Time
 	appReadyAt           time.Time
+	startupFailedAt      time.Time
 	appBannerSeen        bool
 	containerPortSeen    bool
 	httpProbeStreak      int
@@ -812,7 +815,7 @@ func (s *Supervisor) processReload(req reloadRequest) error {
 		s.setState(StateRestarting, "")
 	}
 
-	if err := s.restartJVM(newSnap); err != nil {
+	if err := s.restartJVMWithRetry(newSnap, req.watchdogCause != nil); err != nil {
 		s.setState(StateCrashed, err.Error())
 		return err
 	}
@@ -847,6 +850,105 @@ func (s *Supervisor) processReload(req reloadRequest) error {
 	s.logSupervisor("[READY] %s ready on http://127.0.0.1:%d%s (PID=%d, Java=%s, mode=%s, took=%s)",
 		s.instanceID, readyPort, s.normalizeContextPath(), readyPID, s.jdkInfo.VersionRaw, readyMode, formatDurationShort(dur))
 	return nil
+}
+
+func (s *Supervisor) restartJVMWithRetry(classSnap map[string]*ClassMetadata, isWatchdog bool) error {
+	maxRetries := s.cfg.StartupRetryCount
+	if maxRetries == 0 {
+		maxRetries = 2
+	} else if maxRetries < 0 {
+		maxRetries = 0
+	}
+	baseBackoff := s.cfg.StartupRetryBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = 3 * time.Second
+	}
+
+	for attempt := 0; ; attempt++ {
+		err := s.restartJVM(classSnap)
+		if err == nil {
+			return nil
+		}
+
+		s.mu.Lock()
+		gen := s.generation
+		s.mu.Unlock()
+		genLogs := s.generationLogs(gen)
+
+		// Always terminate any lingering/wedged failed JVM process (e.g. non-daemon threads after Spring boot failure)
+		s.stopJVMGracefully()
+
+		select {
+		case <-s.stopCh:
+			return err
+		default:
+		}
+
+		transient, cause := classifyTransientStartupFailure(err, genLogs, isWatchdog)
+		if !transient || attempt >= maxRetries {
+			return err
+		}
+
+		delay := baseBackoff * time.Duration(attempt+1)
+		s.logSupervisor("[RETRY] Transient startup failure (%s, retry %d/%d): %v -> retrying in %s...",
+			cause, attempt+1, maxRetries, err, formatDurationShort(delay))
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-s.stopCh:
+			timer.Stop()
+			return fmt.Errorf("supervisor stopping")
+		case <-timer.C:
+		}
+	}
+}
+
+func classifyTransientStartupFailure(err error, genLogs []string, isWatchdog bool) (bool, string) {
+	patterns := []struct {
+		needle string
+		label  string
+	}{
+		{"unable to establish loopback connection", "windows loopback pipe refused"},
+		{"permission denied: connect", "loopback socket permission denied"},
+		{"failed to open a new selector", "nio selector creation failed"},
+		{"address already in use", "port transiently in use"},
+		{"was already in use", "port transiently in use"},
+	}
+	checkText := func(text string) (bool, string) {
+		lower := strings.ToLower(text)
+		for _, p := range patterns {
+			if strings.Contains(lower, p.needle) {
+				return true, p.label
+			}
+		}
+		return false, ""
+	}
+	if err != nil {
+		if ok, label := checkText(err.Error()); ok {
+			return true, label
+		}
+	}
+	for _, line := range genLogs {
+		if ok, label := checkText(line); ok {
+			return true, label
+		}
+	}
+	if isWatchdog && err != nil && strings.Contains(strings.ToLower(err.Error()), "startup timed out") {
+		return true, "watchdog restart startup timed out"
+	}
+	return false, ""
+}
+
+func (s *Supervisor) generationLogs(gen int64) []string {
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	var lines []string
+	for _, e := range s.logRing {
+		if e.Generation == gen {
+			lines = append(lines, e.Line)
+		}
+	}
+	return lines
 }
 
 func (s *Supervisor) restartJVM(classSnap map[string]*ClassMetadata) error {
@@ -937,6 +1039,7 @@ func (s *Supervisor) restartJVM(classSnap map[string]*ClassMetadata) error {
 	s.appPID = pid
 	s.appStartedAt = time.Now()
 	s.appReadyAt = time.Time{}
+	s.startupFailedAt = time.Time{}
 	s.appBannerSeen = false
 	s.containerPortSeen = false
 	s.httpProbeStreak = 0
@@ -1018,6 +1121,13 @@ func (s *Supervisor) restartJVM(classSnap map[string]*ClassMetadata) error {
 			}
 			s.mu.Unlock()
 			return nil
+		}
+
+		s.mu.Lock()
+		failedAt := s.startupFailedAt
+		s.mu.Unlock()
+		if !failedAt.IsZero() && time.Since(failedAt) >= 1200*time.Millisecond {
+			return fmt.Errorf("application failed during startup")
 		}
 		time.Sleep(350 * time.Millisecond)
 	}
@@ -1283,6 +1393,13 @@ func (s *Supervisor) inspectJVMLine(line string) {
 			}
 			s.mu.Unlock()
 		}
+	}
+	if strings.Contains(line, "Application run failed") || strings.Contains(line, "APPLICATION FAILED TO START") {
+		s.mu.Lock()
+		if s.appReadyAt.IsZero() && s.startupFailedAt.IsZero() {
+			s.startupFailedAt = time.Now()
+		}
+		s.mu.Unlock()
 	}
 	if strings.Contains(line, "启动成功，服务已就绪") || startedAppLineRegex.MatchString(line) {
 		s.mu.Lock()
